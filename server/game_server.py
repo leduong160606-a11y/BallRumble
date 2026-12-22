@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 from common import config as C
 from common import protocol as P
 from server.database import Database, GameError
+from server.cup import Cup
 from server.room import Player, Room
 
 
@@ -36,6 +37,7 @@ class Client(threading.Thread):
         self.out: "queue.Queue" = queue.Queue(maxsize=800)
         self.closed = False
         self.chat_t = 0.0
+        self.voice_t, self.voice_left = time.time(), float(C.VOICE_PER_SEC)
         self.online_t = time.time()
 
     def send(self, packet):
@@ -81,6 +83,7 @@ class Client(threading.Thread):
             while not self.closed:
                 packet = self.conn.recv()
                 if isinstance(packet, bytes):
+                    self.server.on_voice(self, packet)
                     continue
                 try:
                     self.server.on_packet(self, packet)
@@ -219,10 +222,9 @@ class GameServer:
                 for room in list(self.rooms.values()):
                     try:
                         room.update()
-                        snap = room.snapshot()
-                        if snap:
-                            for pid, p in room.players.items():
-                                if not p.bot and pid in self.clients:
+                        for snap, pids in room.feeds():
+                            for pid in pids:
+                                if pid in self.clients:
                                     self.clients[pid].send_fast(snap)
                         if room.closed:
                             self._close_room(room)
@@ -265,7 +267,12 @@ class GameServer:
         if len(self.rooms) >= C.MAX_ROOMS:
             raise GameError("Máy chủ đã đủ phòng, thử lại sau ít phút")
         rid = next(i for i in iter(lambda: self.rng.randint(1000, 9999), None) if i not in self.rooms)
-        room = self.rooms[rid] = Room(rid, mode, self._send_to, self._on_finish, quick)
+        if mode == "cup":
+            room = Cup(rid, self._send_to, self._on_finish, quick)
+            room.prize = self._cup_prize
+        else:
+            room = Room(rid, mode, self._send_to, self._on_finish, quick)
+        self.rooms[rid] = room
         room.spend_gems = self._spend_gems
         return room
 
@@ -300,13 +307,48 @@ class GameServer:
     def _on_finish(self, room: Room, win: int, players: list) -> dict:
         side = lambda t: [(p.uid, p.name) for p in players if p.team == t]          # noqa: E731
         humans = sum(not p.bot for p in players)
-        out = self.db.finish_match(room.mode, room.round, side(win), side(1 - win), humans, humans > 1 and not room.quick, room.quick)
+        names = lambda t, me=None: ", ".join(p.name for p in players if p.team == t and p is not me)     # noqa: E731
+        notes = {p.uid: {"foes": names(1 - p.team), "mates": names(p.team, p), "mine": room.hearts[p.team], "theirs": room.hearts[1 - p.team],
+                         "balls": p.used, "dealt": round(p.dealt / C.HP_SHOW), "quit": p.pid not in room.players} for p in players if p.uid}
+        out = self.db.finish_match(room.label, room.round, side(win), side(1 - win), humans, humans > 1 and not room.quick, room.quick, notes)
         for p in players:
             c = self.clients.get(p.pid)
             if c and p.uid:
                 self._profile(c)
                 p.balls = self.db.inventory(p.uid)
         return out
+
+    def _cup_prize(self, uid: int, place: int, full: bool) -> dict:
+        got = self.db.cup_prize(uid, place, full)
+        for c in self.clients.values():
+            if c.uid == uid:
+                self._profile(c)
+        return got
+
+    def on_voice(self, c: Client, data: bytes):
+        """Chuyển giọng nói cho những người khác trong phòng bạn bè. Máy chủ không lưu lại gì."""
+        try:
+            sound = P.unpack_voice(data)
+        except P.ProtocolError:
+            return
+        now = time.time()
+        c.voice_left = min(float(C.VOICE_PER_SEC), c.voice_left + (now - c.voice_t) * C.VOICE_PER_SEC)
+        c.voice_t = now
+        if c.voice_left < 1:
+            return
+        c.voice_left -= 1
+        with self.lock:
+            room = c.room
+            if room is None or room.quick:               # ghép ngẫu nhiên với người lạ thì không mở mic
+                return
+            packet = P.pack_voice(sound, c.pid)
+            for p in room.players.values():
+                o = self.clients.get(p.pid)
+                if o and o is not c and not p.bot:
+                    if o.udp_addr:
+                        self.udp_send(packet, o.udp_addr)
+                    elif o.out.qsize() < 30:
+                        o.send(packet)
 
     # ------------------------------------------------------------ xử lý gói tin
     def _send_to(self, pid: int, packet: dict):
@@ -324,6 +366,8 @@ class GameServer:
 
     def _auth(self, c: Client, p: dict):
         """Đăng ký, đăng nhập bằng mật khẩu, hoặc vào lại bằng mã ghi nhớ."""
+        if p.get("ver") != C.VERSION:                    # bản khác nhau thì gói tin khác nhau, vào chỉ gây lỗi khó hiểu
+            raise GameError("Bản game khác với máy chủ, hãy lấy bản mới nhất")
         how, key = p["how"], f"{c.addr[0]}|{str(p.get('name', '')).casefold()}"
         recent = [t for t in self.fails.get(key, []) if time.time() - t < 60]
         if len(recent) >= 5:
@@ -390,6 +434,8 @@ class GameServer:
             elif kind == "finisher":
                 self.db.finisher(c.uid, p["item"])
                 self._profile(c)
+            elif kind == "history":
+                c.send({"type": "history", **self.db.history(c.uid)})
             elif kind == "board":
                 c.send({"type": "board", "rows": self.db.leaderboard()})
             elif kind == "rooms":
@@ -407,13 +453,13 @@ class GameServer:
         elif kind == "unqueue":
             c.queued = None
             c.send({"type": "unqueued"})
-        elif kind == "practice" and p["mode"] in ("1v1", "2v2"):
+        elif kind == "practice" and p["mode"] in C.MODES:
             room = self._new_room(p["mode"], quick=True)
             self._join(c, room)
             while len(room.players) < room.size:
                 room.add_bot()
             room.start()
-        elif kind == "create" and p["mode"] in ("1v1", "2v2"):
+        elif kind == "create" and p["mode"] in C.MODES:
             self._join(c, self._new_room(p["mode"]))
         elif kind == "join":
             room = self.rooms.get(int(p["id"]))

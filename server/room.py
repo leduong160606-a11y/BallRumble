@@ -26,6 +26,7 @@ class Player:
         self.locked = False
         self.wait = 0.0                                   # máy giả vờ suy nghĩ
         self.dealt = 0.0
+        self.used: List[str] = []                         # bi đã dùng qua từng hiệp, để ghi lịch sử đấu
 
     @property
     def bot(self) -> bool:
@@ -48,6 +49,11 @@ class Room:
         self.battle: Optional[Battle] = None
         self.over: Optional[float] = None
         self.closed = False
+        self.win: Optional[int] = None
+        self.label = mode                                 # tên chế độ ghi vào lịch sử
+        self.watchers: List[int] = []                     # người ngồi xem (trong giải đấu)
+        self.cup: Optional[dict] = None                   # trận này thuộc vòng nào của giải
+        self.last_reveal: Optional[dict] = None
         self.spend_gems: Callable[[int, int], None] = lambda uid, n: None
 
     # ------------------------------------------------------------ gửi tin
@@ -55,12 +61,14 @@ class Room:
         for p in list(self.players.values()):
             if not p.bot:
                 self._send(p.pid, packet)
+        for pid in self.watchers:
+            self._send(pid, packet)
 
     def state(self) -> dict:
         return {"type": "room", "id": self.id, "mode": self.mode, "quick": self.quick, "host": self.host, "phase": self.phase,
                 "left": round(max(0.0, self.timer), 2), "round": self.round, "hearts": self.hearts, "size": self.size,
                 "ready": [p.pid for p in self.players.values() if (p.pick if self.phase == "pick" else p.locked)],
-                "players": [p.info() for p in self.players.values()]}
+                "players": [p.info() for p in self.players.values()], "cup": self.cup}
 
     def sync(self):
         self.broadcast(self.state())
@@ -131,7 +139,7 @@ class Room:
             return "Cần đủ người và hai đội bằng nhau. Bạn có thể thêm máy"
         self.hearts, self.round = [C.HEARTS, C.HEARTS], 0
         for p in self.players.values():
-            p.any_left, p.dealt = 1, 0.0
+            p.any_left, p.dealt, p.used = 1, 0.0, []
         self._to_pick()
         return ""
 
@@ -186,8 +194,10 @@ class Room:
         fs = self._fighters()
         for p in self.players.values():
             p.wait = self.rng.uniform(1.0, 2.5)
+            p.used.append(p.pick)
         self.sync()
-        self.broadcast({"type": "reveal", "balls": [dict(f, x=x, y=y) for f, (x, y) in zip(fs, start_spots([f["team"] for f in fs]))]})
+        self.last_reveal = {"type": "reveal", "balls": [dict(f, x=x, y=y) for f, (x, y) in zip(fs, start_spots([f["team"] for f in fs]))]}
+        self.broadcast(self.last_reveal)
 
     def _to_fight(self):
         self.battle = Battle(self._fighters(), self._event, self.rng)
@@ -217,6 +227,7 @@ class Room:
         everyone = list(self.players.values()) + ([quitter] if quitter else [])
         if win is None:
             win = self.rng.randint(0, 1)                   # hòa sau 9 hiệp: bốc thăm
+        self.win = win
         rewards = self._on_finish(self, win, everyone)
         rows = [{**p.info(), "won": p.team == win, "dealt": round(p.dealt), "reward": rewards.get(p.uid) if p.uid else None} for p in everyone]
         self.sync()
@@ -281,3 +292,9 @@ class Room:
 
     def snapshot(self) -> Optional[bytes]:
         return P.pack_snapshot(self.tick, self.battle) if self.battle and self.phase in ("countdown", "fight") else None
+
+    def feeds(self):
+        """Ảnh chụp trận đấu và những người cần nhận nó."""
+        snap = self.snapshot()
+        if snap:
+            yield snap, [p.pid for p in self.players.values() if not p.bot] + self.watchers

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -29,6 +30,12 @@ CREATE TABLE IF NOT EXISTS finishers (user INTEGER, item TEXT, PRIMARY KEY (user
 CREATE TABLE IF NOT EXISTS quests (user INTEGER, quest TEXT, progress INTEGER DEFAULT 0, claimed INTEGER DEFAULT 0, PRIMARY KEY (user, quest));
 CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user INTEGER, expires REAL);
 CREATE TABLE IF NOT EXISTS matches (id INTEGER PRIMARY KEY AUTOINCREMENT, played_at REAL, mode TEXT, rounds INTEGER, winners TEXT, losers TEXT);
+CREATE TABLE IF NOT EXISTS history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user INTEGER NOT NULL, played_at REAL, mode TEXT, won INTEGER, rounds INTEGER, foes TEXT, mates TEXT,
+    mine INTEGER, theirs INTEGER, balls TEXT, dealt INTEGER, coins INTEGER, trophies INTEGER, quit INTEGER
+);
+CREATE INDEX IF NOT EXISTS history_user ON history (user, id);
+CREATE TABLE IF NOT EXISTS cups (user INTEGER PRIMARY KEY, won INTEGER NOT NULL);
 """
 ROUNDS = 200_000                              # số vòng băm PBKDF2
 SESSION_DAYS = 30
@@ -254,8 +261,10 @@ class Database:
             self.db.execute("UPDATE users SET finisher=? WHERE id=?", (item, uid))
 
     # ------------------------------------------------------------ kết quả trận
-    def finish_match(self, mode: str, rounds: int, winners: list, losers: list, humans: int, friends: bool, ranked: bool) -> dict:
-        """winners, losers: [(uid hoặc None nếu là máy, tên)]. Trả về phần thưởng của từng tài khoản."""
+    def finish_match(self, mode: str, rounds: int, winners: list, losers: list, humans: int, friends: bool, ranked: bool,
+                     notes: Optional[dict] = None) -> dict:
+        """winners, losers: [(uid hoặc None nếu là máy, tên)]. notes: chi tiết từng người để ghi lịch sử.
+        Trả về phần thưởng của từng tài khoản."""
         out = {}
         with self.lock, self.db:
             self.db.execute("INSERT INTO matches (played_at, mode, rounds, winners, losers) VALUES (?,?,?,?,?)",
@@ -282,7 +291,41 @@ class Database:
                         self.db.execute("UPDATE quests SET progress=MIN(progress+?, ?) WHERE user=? AND quest=?",
                                         (step, C.QUESTS[quest]["goal"], uid, quest))
                     out[uid] = {"coins": coins, "xp": xp, "trophies": cup, "levels": ups, "won": won}
+                    n = (notes or {}).get(uid)
+                    if n:
+                        self.db.execute("INSERT INTO history (user, played_at, mode, won, rounds, foes, mates, mine, theirs, balls, dealt, coins, trophies, quit) "
+                                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                        (uid, time.time(), mode, int(won), rounds, n["foes"], n["mates"], n["mine"], n["theirs"], json.dumps(n["balls"]),
+                                         n["dealt"], coins, cup, int(n["quit"])))
+                        self.db.execute("DELETE FROM history WHERE user=? AND id NOT IN (SELECT id FROM history WHERE user=? ORDER BY id DESC LIMIT ?)",
+                                        (uid, uid, C.HISTORY_KEEP))
         return out
+
+    def history(self, uid: int) -> dict:
+        """Các trận gần nhất (mới trước) kèm vài con số tổng kết."""
+        with self.lock:
+            rows = [dict(r) for r in self.db.execute("SELECT * FROM history WHERE user=? ORDER BY id DESC LIMIT ?", (uid, C.HISTORY_KEEP))]
+            cups = self.db.execute("SELECT won FROM cups WHERE user=?", (uid,)).fetchone()
+        used = {}
+        for r in rows:
+            r["balls"] = [b for b in json.loads(r["balls"]) if b in C.BALLS]
+            for b in r["balls"]:
+                used[b] = used.get(b, 0) + 1
+        streak = 0
+        for r in rows:
+            if not r["won"]:
+                break
+            streak += 1
+        return {"rows": rows, "streak": streak, "cups": cups["won"] if cups else 0, "top": max(used, key=used.get) if used else None}
+
+    def cup_prize(self, uid: int, place: int, full: bool) -> dict:
+        """Thưởng thêm khi vô địch hoặc á quân. Giải có từ 2 người thật thì thưởng đủ, vô địch được thêm 1 hộp bi."""
+        coins, boxes = C.CUP_PRIZE[place] // (1 if full else 2), int(full and place == 1)
+        with self.lock, self.db:
+            self.db.execute("UPDATE users SET coins=coins+?, free_boxes=free_boxes+? WHERE id=?", (coins, boxes, uid))
+            if place == 1:
+                self.db.execute("INSERT INTO cups VALUES (?,1) ON CONFLICT(user) DO UPDATE SET won=won+1", (uid,))
+        return {"place": place, "coins": coins, "boxes": boxes}
 
     def leaderboard(self, limit: int = 20) -> list:
         with self.lock:
