@@ -383,6 +383,29 @@ def icons():
     a.oval(64, 90, 7, 7)
     a.paint(a.ink, line=0)
     done(a, "warn")
+    for name in ("mic", "mic_off"):
+        a = new()
+        a.stroke([(28, 58), (34, 84), (64, 96), (94, 84), (100, 58)], 22)
+        a.stroke([(28, 58), (34, 84), (64, 96), (94, 84), (100, 58)], 9, "#D5DDF0")
+        a.stroke([(64, 96), (64, 114)], 20)
+        a.stroke([(64, 96), (64, 112)], 8, "#D5DDF0")
+        a.rect(42, 10, 44, 70, 22)
+        a.paint("#8DF0A4" if name == "mic" else "#D5DDF0", "#2FA75A" if name == "mic" else "#8E9BBF")
+        a.rect(51, 20, 9, 34, 4)
+        a.paint("#FFFFFF", line=0, a=0.8)
+        if name == "mic_off":
+            a.stroke([(20, 18), (108, 108)], 26, t=0.01)
+            a.stroke([(20, 18), (108, 108)], 13, "#FF3355", t=0.01)
+        done(a, name)
+    a = new()                                             # lịch sử: đồng hồ
+    a.oval(64, 64, 52, 52)
+    a.paint("#74C4FF", "#3283EA")
+    a.oval(64, 64, 38, 38)
+    a.paint("#FFFFFF", "#E3EBFA", line=5)
+    a.stroke([(64, 40), (64, 66), (82, 76)], 10, t=0.01)
+    a.oval(64, 66, 6, 6)
+    a.paint("#FF3355", line=0)
+    done(a, "history")
 
 
 if __name__ == "__main__":
