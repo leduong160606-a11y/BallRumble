@@ -33,6 +33,7 @@ class Match:
         self.hurt, self.bubble = {}, {}
         self.chat_open, self.chat_text = False, ""
         self.beep = 99
+        self.offer_t = 0.0
         self.heart_pop = [0.0, 0.0]
 
     # ------------------------------------------------------------ gói tin
@@ -52,6 +53,8 @@ class Match:
         self.arena.finish.update({q["pid"]: q["finisher"] for q in p["players"]})
         if self.phase != old:
             self.t0, self.beep = now, 99
+            if self.phase in ("bracket", "podium", "lobby"):
+                self.result = self.end = None
             if self.phase == "pick":
                 self.offer = self.reveal = self.end = self.my_pick = None
                 self.any_mode, self.hearts = False, list(p["hearts"])
@@ -85,7 +88,7 @@ class Match:
             self.result = dict(p, t=time.perf_counter())
             won = bool(self.me and self.me["team"] == p["win"])
             self.snd.music("music_lobby")
-            self.snd.play("win" if won else "lose")
+            self.snd.play("win" if won or not self.me else "lose")
         elif kind == "chat":
             self.bubble[p["pid"]] = (p["text"], time.perf_counter())
             self.snd.play("click", 0.5)
@@ -135,6 +138,10 @@ class Match:
             tw = max(90, g.text_w(name, 20) + 30)
             g.panel(round(x - tw / 2), FEET + 8, round(tw), 32, col, None, INK, 3, 14)
             g.text(name, x, FEET + 24, 20, "#FFFFFF", INK, 2)
+            if self.app.voice.talking(-1 if p["pid"] == self.net.pid else p["pid"]):
+                q = (now * 1.8) % 1                      # sóng tỏa ra khi đang nói
+                g.disc(x + tw / 2 + 20, FEET + 24, 15 + 12 * q, "#8BEA72", 0.9 * (1 - q), 4)
+                g.img("ic_mic", x + tw / 2 + 20, FEET + 24, 34)
             say = self.bubble.get(p["pid"])
             if say and now - say[1] < 5:
                 lines = g.wrap(say[0], 18, 190)[:4]
@@ -230,11 +237,19 @@ class Match:
         else:
             self._chat()
             if self.phase != "lobby" and g.button("", 14, 14, 52, 46, "red", icon=None):
-                self.app.ask("Rời trận?", "Bạn sẽ bị xử thua trận này.", lambda: self.net.send(type="leave"))
+                self.app.ask("Rời giải đấu?" if self.room.get("cup") else "Rời trận?", "Bạn sẽ bị loại khỏi giải." if self.room.get("cup") else "Bạn sẽ bị xử thua trận này.", lambda: self.net.send(type="leave"))
             g.text("×", 40, 34, 40, "#FFFFFF", INK, 2.5)
 
     def _hud(self, now, left):
         g, a = self.g, self.arena
+        cup = self.room.get("cup")
+        if cup and self.phase != "result":
+            text = cup["name"] + ("" if self.me else " · bạn đang xem")
+            tw = g.text_w(text, 20) + 44
+            g.panel(W - 14 - tw, 14, tw, 40, "#7A4CE0", "#5B34C9", INK, 4, 18)
+            g.text(text, W - 14 - tw / 2, 34, 20, "#FFFFFF", INK, 2.5)
+        if not self.me and self.phase in ("pick", "aim"):
+            g.text("Hai bạn đang chọn bi" if self.phase == "pick" else "Hai bạn đang ngắm hướng", CX, CY - 200, 30, "#FFFFFF", INK, 4)
         if not self.room.get("round") or self.phase == "result":
             return
         g.panel(CX - 74, 6, 148, 46, "#FFE57A", "#FFB01E", INK, 4, 20)
@@ -378,7 +393,8 @@ class Match:
                 a.ball(b["kind"], x, y, S * z, now * 40 * a.mir, team=a.color(b["owner"]))
                 g.text(C.BALLS[b["kind"]]["name"], x, y + 52, 20, "#FFFFFF", INK, 3)
                 g.text(f"Cấp {b['level']}", x, y + 74, 16, "#FFE14D", INK, 2.5)
-        g.text("Đã khóa hướng" if self.locked else "Rê chuột để ngắm, bấm để khóa", CX, CY - SIZE / 2 + 66, 24, "#FFE14D", INK, 3.5)
+        if mine:
+            g.text("Đã khóa hướng" if self.locked else "Rê chuột để ngắm, bấm để khóa", CX, CY - SIZE / 2 + 66, 24, "#FFE14D", INK, 3.5)
         if mine and not self.locked:
             go = g.button("KHÓA HƯỚNG", CX - 130, 648, 260, 58, "green", 27, "lock")
             if go or (q > 0.4 and g.hit(CX - SIZE / 2, CY - SIZE / 2, SIZE, SIZE)) or g.key(pg.K_SPACE, pg.K_RETURN) and not self.chat_open:
@@ -422,23 +438,28 @@ class Match:
             e["done"] = True
         a.fx.draw(True)
         if t > 0.2:
-            text, col = ("HÒA HIỆP NÀY", "#FFFFFF") if win is None else ("BẠN THẮNG HIỆP!", "#8BEA72") if win == a.team else ("THUA HIỆP NÀY", "#FF8A9A")
+            text, col = ("HÒA HIỆP NÀY", "#FFFFFF") if win is None else (self._team_name(win) + " THẮNG HIỆP", "#8BEA72") if not self.me else ("BẠN THẮNG HIỆP!", "#8BEA72") if win == a.team else ("THUA HIỆP NÀY", "#FF8A9A")
             g.text(text, CX, CY - 150, 56, col, INK, 6, zoom=pop((t - 0.2) / 0.35))
             if e["done"]:
                 h = self.hearts
                 g.text(f"{h[a.team]}  –  {h[1 - a.team]}", CX, CY + 20, 100, "#FFFFFF", INK, 7, zoom=pop((t - 1.05) / 0.3))
                 g.text("Số tim còn lại", CX, CY + 96, 24, "#C9D6F5", INK, 3)
 
+    def _team_name(self, team):
+        return ", ".join(p["name"] for p in self.room["players"] if p["team"] == team).upper() or "ĐỐI THỦ"
+
     # ------------------------------------------------------------ kết quả
     def _result(self, now):
         g, r, t = self.g, self.result, now - self.result["t"]
         won = bool(self.me) and self.me["team"] == r["win"]
+        cup = self.room.get("cup")
+        title = "CHIẾN THẮNG!" if won else "THUA MẤT RỒI" if self.me else self._team_name(r["win"]) + " THẮNG"
         z = pop(t / 0.4)
         cols = ("#FFE57A", "#FFB01E", "#8BEA72", "#74C4FF", "#FF9CC8")
         if won and random.random() < 0.3 and t < 6:
             self.arena.fx.add("paper", random.uniform(0, W), -10, 3.5, vy=150, vx=random.uniform(-60, 60), size=10, rot=random.uniform(0, 360), spin=random.uniform(-300, 300), color=random.choice(cols), drag=0.0)
         g.panel(CX - 330, 150, 660, 420, "#33458A", "#1A2555", "#FFFFFF", 5, 28, alpha=min(1, t * 4))
-        g.text("CHIẾN THẮNG!" if won else "THUA MẤT RỒI", CX, 128, 82, "#FFE14D" if won else "#C9D6F5", INK, 8, zoom=max(0.02, z))
+        g.text(title, CX, 128, 82 if len(title) < 15 else 54, "#FFE14D" if won or not self.me else "#C9D6F5", INK, 8, zoom=max(0.02, z))
         if r.get("quit"):
             g.text(f"{r['quit']} đã rời trận", CX, 192, 20, "#C9D6F5", bold=False)
         rows = sorted(r["rows"], key=lambda q: (q["team"] != self.arena.team, -q["dealt"]))
@@ -464,7 +485,12 @@ class Match:
             if rw["levels"]:
                 g.text(f"LÊN CẤP! Tặng {rw['levels']} hộp bi và {rw['levels'] * C.LEVEL_GEMS} ngọc", CX, 482, 20, "#8BEA72", INK, 3)
         if t > 0.6:
-            if self.room.get("quick"):
+            if cup:
+                last = cup["name"] == "Chung kết"
+                text = ("Bạn là nhà vô địch!" if won else "Bạn được giải nhì") if last and self.me else "Vào chung kết!" if won else "Ngồi xem chung kết để cổ vũ nhé" if self.me else ""
+                g.text(text, CX, 512, 28, "#8BEA72" if won else "#FFFFFF", INK, 3.5)
+                g.text("Lên bục nhận giải…" if last else "Chờ các trận khác xong…", CX, 546, 18, "#C9D6F5")
+            elif self.room.get("quick"):
                 if g.button("Chơi tiếp", CX - 262, 496, 254, 58, "green", 28, "swords"):
                     self.app.next_game = self.quick_mode
                     self.net.send(type="leave")

@@ -19,6 +19,7 @@ import pygame as pg
 from client.gfx import INK, ROOT, H, W, Gfx, Sound, asset, ease_out, pop
 from client.match import Match
 from client.net import NetClient, discover
+from client.voice import Voice
 from common import config as C
 
 SETTINGS = C.data("settings.json")
@@ -27,7 +28,7 @@ PRACTICE, QUEUE = "practice", "queue"
 
 
 def load_settings() -> dict:
-    base = {"server": "auto", "name": "", "sessions": {}, "volume": 0.7, "music": 0.4, "full": False, "mode": "1v1"}
+    base = {"server": "auto", "name": "", "sessions": {}, "volume": 0.7, "music": 0.4, "voice": 0.9, "full": False, "mode": "1v1"}
     try:
         with open(SETTINGS, encoding="utf-8") as fh:
             base.update(json.load(fh))
@@ -89,6 +90,8 @@ class App:
         self.snd = Sound(self.cfg["volume"], self.cfg["music"])
         self.g.on_click = lambda: self.snd.play("click", 0.7, 0)
         self.net, self.local = NetClient(), LocalServer()
+        self.voice = Voice(self.net.send_voice, self.cfg["voice"])
+        self.net.on_voice = self.voice.hear
         self.clock, self.running = pg.time.Clock(), True
         self.scene, self.profile = "login", None
         self.tab, self.password, self.name, self.busy = "login", "", self.cfg["name"], ""
@@ -102,6 +105,7 @@ class App:
         self.queued = None
         self.match = None
         self.next_game = None
+        self.history, self.page = None, 0
         self.board, self.join_id, self.sel = None, "", None
         self.show_fps = self.hand = False
         self.fx_t = 0.0
@@ -178,7 +182,7 @@ class App:
     def on_welcome(self, p):
         if self.pending:
             self.busy = "Đang đăng nhập"
-            self.net.send(type="auth", **self.pending)
+            self.net.send(type="auth", ver=C.VERSION, **self.pending)
 
     def on_auth_ok(self, p):
         self.cfg["sessions"][self.key] = p["session"]
@@ -225,6 +229,7 @@ class App:
         self.back_to_login("")
 
     def back_to_login(self, text):
+        self.voice.close()
         self.scene, self.profile, self.match, self.window, self.opening, self.queued, self.busy, self.question = "login", None, None, None, None, None, "", None
         self.snd.music("music_lobby")
         if text:
@@ -245,6 +250,9 @@ class App:
     def on_unqueued(self, p):
         self.queued = None
 
+    def on_history(self, p):
+        self.history = p
+
     def on_board(self, p):
         self.board = p["rows"]
 
@@ -257,16 +265,30 @@ class App:
         self.snd.play("roll")
 
     def on_room(self, p):
-        if self.match is None:
-            self.match = Match(self, getattr(self, "quick", None) if p["quick"] else None)
+        if self.match is None or (self.match.room and self.match.room["id"] != p["id"]):       # vào phòng mới, hoặc sang trận khác của giải
+            old, self.match = self.match, Match(self, getattr(self, "quick", None) if p["quick"] else None)
+            if old:
+                self.match.bubble, self.match.chat_open, self.match.chat_text = old.bubble, old.chat_open, old.chat_text
+        if not p["quick"] and sum(not q["bot"] for q in p["players"]) > 1:
+            self.voice.open_speaker()
         self.queued, self.window, self.opening, self.join_id = None, None, None, ""
         if p["phase"] == "lobby" and self.match.phase not in ("", "lobby"):
             self.match = Match(self)
             self.snd.music("music_lobby")
         self.match.on_room(p)
-        self.scene = "room" if p["phase"] == "lobby" else "match"
+        if p["phase"] in ("bracket", "podium"):
+            self.scene = "cup"
+            self.cup = p
+            if p["phase"] == "podium":
+                self.snd.music("music_lobby")
+                self.snd.play("win")
+            else:
+                self.snd.play("reveal")
+        else:
+            self.scene = "room" if p["phase"] == "lobby" else "match"
 
     def on_left(self, p):
+        self.voice.close()                               # ra khỏi phòng là tắt mic
         self.scene, self.match, self.question = "lobby", None, None
         self.snd.music("music_lobby")
         self.fx_t = time.perf_counter()
@@ -407,12 +429,16 @@ class App:
         g.panel(900, 120, 344, 452, "#FFFFFF", "#E3EBFA", INK, 5, 28)
         g.img("ic_swords", 954, 164, 56)
         g.text("VÀO TRẬN", 990, 164, 32, "#33458A", anchor="l")
-        for i, m in enumerate(("1v1", "2v2")):
-            if g.button("1 đấu 1" if m == "1v1" else "2 đấu 2", 920 + i * 154, 198, 148, 44, "yellow" if self.cfg["mode"] == m else "gray", 21):
+        for i, (m, t) in enumerate(C.MODES.items()):
+            if g.button(t, 920 + i * 103, 198, 98, 44, "yellow" if self.cfg["mode"] == m else "gray", 18):
                 self.cfg["mode"] = m
-        if g.button("CHƠI NHANH", 920, 252, 304, 66, "green", 32):
+        cup = self.cfg["mode"] == "cup"
+        if cup:
+            g.img("ic_cup", 950, 285, 56)
+            g.paragraph("4 người. Vô địch thêm 200 xu và 1 hộp bi nếu có từ 2 người thật", 1100, 266, 16, 236, "#4A5890")
+        elif g.button("CHƠI NHANH", 920, 252, 304, 66, "green", 32):
             self.play(QUEUE, self.cfg["mode"])
-        if g.button("Tạo phòng, lấy mã", 920, 332, 304, 54, "purple", 24, "friends"):
+        if g.button("Tạo giải, lấy mã" if cup else "Tạo phòng, lấy mã", 920, 332, 304, 54, "green" if cup else "purple", 24, "friends"):
             self.net.send(type="create", mode=self.cfg["mode"])
         self.join_id, enter = g.field("join", self.join_id, 920, 402, 184, 52, "Nhập mã", limit=4, size=25)
         self.join_id = "".join(c for c in self.join_id if c.isdigit())
@@ -421,18 +447,21 @@ class App:
                 self.net.send(type="join", id=int(self.join_id))
             else:
                 self.toast("Mã phòng có 4 số")
-        if g.button("Đấu với máy", 920, 474, 304, 54, "blue", 24, "bot"):
+        if g.button("Đấu giải với máy" if cup else "Đấu với máy", 920, 474, 304, 54, "blue", 24, "bot"):
             self.play(PRACTICE, self.cfg["mode"])
         g.disc(1010, 556, 5, "#3DBB4C")
         g.text(f"{max(1, self.crowd['online'])} người đang online", 1022, 555, 16, "#4A5890", anchor="l", bold=False)
         # hàng nút dưới
-        for i, (k, t, ic, badge) in enumerate((("bag", "Kho bi", "bag", False), ("look", "Nhân vật", "star", False), ("tasks", "Nhiệm vụ", "tasks", self._claimable()), ("board", "Xếp hạng", "cup", False), ("finish", "Kết liễu", "shop", False),
+        for i, (k, t, ic, badge) in enumerate((("bag", "Kho bi", "bag", False), ("look", "Nhân vật", "star", False), ("tasks", "Nhiệm vụ", "tasks", self._claimable()), ("board", "Xếp hạng", "cup", False), ("history", "Lịch sử", "history", False), ("finish", "Kết liễu", "shop", False),
                                                ("settings", "Cài đặt", "gear", False))):
-            if g.button(t, 372 + i * 146, 626, 138, 60, "dark", 18, ic, badge=badge):
+            if g.button(t, 354 + i * 129, 626, 123, 60, "dark", 16, ic, badge=badge):
                 self.window = k
                 if k == "board":
                     self.board = None
                     self.net.send(type="board")
+                elif k == "history":
+                    self.history, self.page = None, 0
+                    self.net.send(type="history")
         g.enabled = not self.question
         if self.opening:
             self._opening(now)
@@ -496,7 +525,7 @@ class App:
             self.queued = None
 
     # ------------------------------------------------------------ các cửa sổ trong sảnh
-    TITLES = {"shop": "Máy quay bi", "bag": "Kho bi", "look": "Chọn nhân vật", "tasks": "Nhiệm vụ và quà", "board": "Bảng xếp hạng", "finish": "Hiệu ứng kết liễu", "settings": "Cài đặt", "help": "Cách chơi"}
+    TITLES = {"shop": "Máy quay bi", "bag": "Kho bi", "look": "Chọn nhân vật", "tasks": "Nhiệm vụ và quà", "board": "Bảng xếp hạng", "history": "Lịch sử đấu", "finish": "Hiệu ứng kết liễu", "settings": "Cài đặt", "help": "Cách chơi"}
 
     def _window(self, now):
         g, k = self.g, self.window
@@ -511,6 +540,7 @@ class App:
         getattr(self, "_w_" + k)(x, y + 84, w, h - 84, now)
         if g.button("", x + w - 66, y + 13, 48, 44, "red") or g.key(pg.K_ESCAPE):
             self.window, g.focus = None, None
+            self.voice.close()
             self.save()
         g.text("×", x + w - 42, y + 32, 40, "#FFFFFF", INK, 2.5)
 
@@ -715,6 +745,59 @@ class App:
             g.img("ic_cup", cx + 410, cy + 23, 34)
             g.text(r["trophies"], cx + 484, cy + 23, 20, "#33458A", anchor="r")
 
+    @staticmethod
+    def _when(t):
+        """Giờ đấu viết cho dễ hiểu: vừa xong, 12 phút trước, hôm nay 20:15, 21/12 08:30."""
+        ago, a, b = time.time() - t, time.localtime(t), time.localtime()
+        if ago < 90:
+            return "Vừa xong"
+        if ago < 3600:
+            return f"{ago / 60:.0f} phút trước"
+        return time.strftime("Hôm nay %H:%M" if a[:3] == b[:3] else "%d/%m %H:%M", a)
+
+    def _w_history(self, x, y, w, h, now):
+        g, d = self.g, self.history
+        if d is None:
+            return g.text("Đang tải…", W / 2, y + 200, 28, "#33458A")
+        p, rows = self.profile, d["rows"]
+        cards = (("Số trận", p["matches"]), ("Tỉ lệ thắng", f"{p['wins'] * 100 // max(1, p['matches'])}%"), ("Đang thắng liền", d["streak"]), ("Vô địch giải", d["cups"]))
+        for i, (t, v) in enumerate(cards):
+            g.panel(x + 24 + i * 200, y + 2, 190, 74, "#FFFFFF", "#EAF2FF", "#7D8FC0", 3, 16)
+            g.text(v, x + 119 + i * 200, y + 27, 30, "#33458A")
+            g.text(t, x + 119 + i * 200, y + 58, 16, "#4A5890", bold=False)
+        g.panel(x + 824, y + 2, 212, 74, "#FFFFFF", "#EAF2FF", "#7D8FC0", 3, 16)
+        if d["top"]:
+            g.img(f"i_{d['top']}", x + 862, y + 39, 62)
+            g.text("Hay dùng nhất", x + 898, y + 25, 16, "#4A5890", anchor="l", bold=False)
+            g.text(g.fit(C.BALLS[d["top"]]["name"], 19, 132), x + 898, y + 50, 19, "#33458A", anchor="l")
+        if not rows:
+            g.text("Chưa có trận nào. Vào đấu một trận rồi quay lại đây nhé", W / 2, y + 250, 24, "#4A5890")
+            return None
+        per = 7
+        pages = (len(rows) + per - 1) // per
+        self.page = max(0, min(pages - 1, self.page - g.wheel))
+        for i, r in enumerate(rows[self.page * per:(self.page + 1) * per]):
+            yy, won = y + 86 + i * 52, r["won"]
+            g.panel(x + 24, yy, w - 48, 47, "#E4F8DF" if won else "#FDE6EA", None, "#5DB558" if won else "#E08A9A", 2.5, 14)
+            g.panel(x + 32, yy + 8, 74, 31, "#4BD675" if won else "#FF6B7F", None, INK, 2.5, 13)
+            g.text("Thắng" if won else "Bỏ trận" if r["quit"] else "Thua", x + 69, yy + 24, 16, "#FFFFFF", INK, 2)
+            g.text(C.MODES.get(r["mode"], r["mode"]), x + 120, yy + 24, 17, "#4A5890", anchor="l", bold=False)
+            g.text(f"{r['mine']} – {r['theirs']}", x + 236, yy + 24, 22, "#33458A")
+            g.img("ic_heart", x + 280, yy + 24, 28)
+            who = "với " + r["foes"] + (f" (cùng {r['mates']})" if r["mates"] else "")
+            g.text(g.fit(who, 18, 262), x + 306, yy + 24, 18, "#33458A", anchor="l")
+            for j, b in enumerate(r["balls"][:6]):
+                g.img(f"i_{b}", x + 592 + j * 32, yy + 24, 38)
+            g.text(f"{r['dealt']} sát thương", x + 880, yy + 24, 15, "#4A5890", anchor="r", bold=False)
+            g.text(self._when(r["played_at"]), x + w - 38, yy + 24, 15, "#4A5890", anchor="r", bold=False)
+        if pages > 1:
+            if g.button("Mới hơn", W / 2 - 190, y + 458, 120, 38, "blue", 17, on=self.page > 0):
+                self.page -= 1
+            g.text(f"Trang {self.page + 1}/{pages}", W / 2, y + 478, 18, "#33458A")
+            if g.button("Cũ hơn", W / 2 + 70, y + 458, 120, 38, "blue", 17, on=self.page < pages - 1):
+                self.page += 1
+        return None
+
     def _w_finish(self, x, y, w, h, now):
         g, p = self.g, self.profile
         g.text("Hiệu ứng nổ khi bi của bạn hạ đối thủ. Chỉ để đẹp, không tăng sức mạnh.", W / 2, y + 14, 19, "#4A5890", bold=False)
@@ -737,8 +820,8 @@ class App:
 
     def _w_settings(self, x, y, w, h, now):
         g = self.g
-        for i, (k, t) in enumerate((("volume", "Âm thanh"), ("music", "Nhạc nền"))):
-            yy = y + 40 + i * 76
+        for i, (k, t) in enumerate((("volume", "Âm thanh"), ("music", "Nhạc nền"), ("voice", "Giọng nói"))):
+            yy = y + 24 + i * 62
             g.text(t, x + 210, yy + 16, 26, "#33458A", anchor="l")
             bx, bw = x + 390, 420
             g.bar(bx, yy, bw, 32, self.cfg[k], "#FFE57A", "#FFB01E")
@@ -747,18 +830,33 @@ class App:
             a = g.press_at
             if g.held and a and bx - 20 <= a[0] <= bx + bw + 20 and yy - 12 <= a[1] <= yy + 44:
                 self.cfg[k] = max(0.0, min(1.0, (g.mouse[0] - bx - 16) / (bw - 32)))
-                self.snd.volume, self.snd.music_vol = self.cfg["volume"], self.cfg["music"]
+                self.snd.volume, self.snd.music_vol, self.voice.volume = self.cfg["volume"], self.cfg["music"], self.cfg["voice"]
                 self.snd.apply()
-        g.text("Toàn màn hình", x + 210, y + 212, 26, "#33458A", anchor="l")
-        if g.button("Đang bật" if self.cfg["full"] else "Đang tắt", x + 390, y + 186, 200, 50, "green" if self.cfg["full"] else "gray", 22):
+        g.text("Micro", x + 210, y + 232, 26, "#33458A", anchor="l")
+        v = self.voice
+        if g.button("Dừng thử" if v.loop else "Thử micro", x + 390, y + 208, 200, 46, "red" if v.loop else "purple", 21, "mic"):
+            if v.loop:
+                v.close()
+            else:
+                why = v.open_mic()
+                if why:
+                    self.toast(why)
+                else:
+                    v.open_speaker()
+                    v.loop = True
+        if v.loop:
+            g.bar(x + 612, y + 218, 198, 26, v.level, "#8BEA72", "#3DBB4C")
+        g.text("Nói thử, bạn sẽ nghe lại giọng mình. Nên đeo tai nghe" if v.loop else "nói và nghe lại giọng mình", x + 612, y + 264 if v.loop else y + 231, 16 if v.loop else 19, "#4A5890", anchor="l", bold=False)
+        g.text("Toàn màn hình", x + 210, y + 306, 26, "#33458A", anchor="l")
+        if g.button("Đang bật" if self.cfg["full"] else "Đang tắt", x + 390, y + 282, 200, 46, "green" if self.cfg["full"] else "gray", 22):
             self.toggle_full()
-        g.text("hoặc bấm phím F11", x + 612, y + 212, 19, "#4A5890", anchor="l", bold=False)
-        g.text(("Chơi một mình" if self.key == "solo" else "Máy này là máy chủ" if self.is_host else f"Nối qua {self.net.via}") + f" · độ trễ {self.net.ping_ms:.0f} ms", W / 2, y + 290, 20, "#4A5890", bold=False)
-        if g.button("Xem lại cách chơi", W / 2 - 280, y + 340, 270, 56, "blue", 23):
+        g.text("hoặc bấm phím F11", x + 612, y + 306, 19, "#4A5890", anchor="l", bold=False)
+        g.text(("Chơi một mình" if self.key == "solo" else "Máy này là máy chủ" if self.is_host else f"Nối qua {self.net.via}") + f" · độ trễ {self.net.ping_ms:.0f} ms", W / 2, y + 362, 19, "#4A5890", bold=False)
+        if g.button("Xem lại cách chơi", W / 2 - 280, y + 392, 270, 54, "blue", 23):
             self.window = "help"
-        if g.button("Đăng xuất", W / 2 + 10, y + 340, 270, 56, "red", 23):
+        if g.button("Đăng xuất", W / 2 + 10, y + 392, 270, 54, "red", 23):
             self.net.send(type="logout")
-        g.text(f"{C.GAME_NAME} {C.VERSION} · Lê Minh Đương, Bùi Trọng Phúc · mingd", W / 2, y + 460, 18, "#7D8FC0", bold=False)
+        g.text(f"{C.GAME_NAME} {C.VERSION} · Lê Minh Đương, Bùi Trọng Phúc · mingd", W / 2, y + 482, 17, "#7D8FC0", bold=False)
 
     # ------------------------------------------------------------ PHÒNG BẠN BÈ
     def scene_room(self, dt, now):
@@ -773,7 +871,7 @@ class App:
         m.people(now)
         n, size = len(r["players"]), r["size"]
         g.panel(420, 190, 440, 270, "#FFFFFF", "#E3EBFA", INK, 5, 28)
-        g.text("1 đấu 1" if r["mode"] == "1v1" else "2 đấu 2", W / 2, 226, 34, "#33458A")
+        g.text(C.MODES[r["mode"]], W / 2, 226, 34, "#33458A")
         g.text(f"{n}/{size} người đã vào", W / 2, 262, 21, "#4A5890")
         if host:
             if n < size and g.button("Thêm máy", 450, 292, 186, 50, "blue", 21, "bot"):
@@ -789,9 +887,125 @@ class App:
         if g.button("Rời phòng", 540, 590, 200, 50, "red", 22):
             self.net.send(type="leave")
         m._chat()
+        self.voice_bar()
+
+    def voice_bar(self):
+        """Hai nút mic và loa ở góc dưới bên trái, chỉ có trong phòng bạn bè."""
+        g, v = self.g, self.voice
+        room = self.match.room if self.match else {}
+        if room.get("quick") or self.match.chat_open:
+            return
+        if g.button("", 104, H - 40, 46, 32, "green" if v.on else "red", icon="mic" if v.on else "mic_off") or (g.key(pg.K_m) and not g.focus):
+            if v.on:
+                v.close_mic()
+                self.toast("Đã tắt mic")
+            else:
+                why = v.open_mic()
+                self.toast(why or "Mic đang mở, bạn bè nghe được bạn. Bấm M để tắt", not why)
+        if v.on:
+            g.bar(156, H - 34, 70, 18, v.level, "#8BEA72", "#3DBB4C", bw=2.5)
+        if g.button("Không nghe" if not v.muted else "Nghe lại", 232 if v.on else 156, H - 40, 118, 32, "dark" if not v.muted else "yellow", 14):
+            v.muted = not v.muted
+
+    # ------------------------------------------------------------ GIẢI ĐẤU
+    def scene_cup(self, dt, now):
+        """Bảng đấu giữa các vòng và bục trao giải."""
+        g, p, m = self.g, self.cup, self.match
+        g.background()
+        g.ground(600)
+        left = max(0.0, m.deadline - now)
+        who = p["who"]
+        if p["phase"] == "podium":
+            self._podium(p, who, now)
+        else:
+            g.img("ic_cup", W / 2 - 200, 62, 84)
+            g.img("ic_cup", W / 2 + 200, 62, 84)
+            g.text("CHUNG KẾT" if p["stage"] else "BÁN KẾT", W / 2, 62, 58, "#FFE14D", INK, 6)
+            for i, tie in enumerate(p["ties"][:2]):
+                x, y = 60, 146 + i * 226
+                self._tie(tie, who, x, y, f"Bán kết {i + 1}")
+                g.line(x + 470, y + 97, 590, y + 97, 9, INK)
+                g.line(590, y + 97, 590, 356, 9, INK)
+            g.line(588, 356, 680, 356, 9, INK)
+            self._tie(p["ties"][2] if len(p["ties"]) > 2 else {"a": None, "b": None, "win": None, "score": None}, who, 680, 259, "Chung kết")
+            g.panel(W / 2 - 170, 610, 340, 58, "#FFE57A", "#FFB01E", INK, 4, 24)
+            g.text(f"Vào trận sau {math.ceil(left)} giây", W / 2, 640, 27, "#FFFFFF", INK, 3)
+        if g.button("Rời giải", 1130, 646, 130, 46, "red", 20):
+            self.ask("Rời giải đấu?", "Bạn sẽ bị loại và đối thủ đi tiếp." if p["phase"] != "podium" else "Bạn sẽ về sảnh.", lambda: self.net.send(type="leave"))
+        m._chat()
+        self.voice_bar()
+
+    def _tie(self, tie, who, x, y, title):
+        """Một cặp đấu trong bảng: hai hàng tên, mặt nhân vật và tỉ số tim."""
+        g = self.g
+        g.panel(x, y, 470, 194, "#FFFFFF", "#E3EBFA", INK, 5, 26)
+        g.panel(x + 135, y - 18, 200, 38, "#7A4CE0", "#5B34C9", INK, 4, 18)
+        g.text(title, x + 235, y + 1, 22, "#FFFFFF", INK, 2.5)
+        for i, side in enumerate("ab"):
+            q, yy = who.get(str(tie[side])), y + 30 + i * 78
+            won, lost = tie["win"] is not None and tie["win"] == tie[side], tie["win"] is not None and tie["win"] != tie[side]
+            me = q and q["pid"] == self.net.pid
+            g.panel(x + 14, yy, 442, 70, "#FFF6C9" if me else "#EEF4FF", None, "#FFB01E" if won else "#7D8FC0", 5 if won else 3, 18)
+            if not q:
+                g.text("Chờ người thắng", x + 235, yy + 36, 22, "#97A5CC")
+                continue
+            self._face(q["look"], x + 54, yy + 35, 58)
+            g.text(g.fit(q["name"], 24, 220), x + 94, yy + 24, 24, "#9AA6C6" if lost else "#33458A", anchor="l")
+            g.text(("Bạn" if me else "Máy" if q["bot"] else "Người chơi") + f" · Cấp {q['level']}", x + 94, yy + 51, 15, "#4A5890", anchor="l", bold=False)
+            if self.voice.talking(-1 if me else q["pid"]):
+                g.img("ic_mic", x + 330, yy + 35, 34)
+            if tie["score"]:
+                g.text(tie["score"][i], x + 392, yy + 36, 38, "#3DBB4C" if won else "#E0304A", INK, 3)
+                g.img("ic_heart", x + 426, yy + 36, 36)
+            elif won:
+                g.img("ic_check", x + 420, yy + 35, 44)
+
+    def _podium(self, p, who, now):
+        g, last = self.g, p["ties"][2]
+        champ = who.get(str(p["champion"]))
+        mine = p["champion"] == self.net.pid
+        fx = self.match.arena.fx
+        fx.update(1 / 60)
+        if random.random() < 0.35:
+            fx.add("paper", random.uniform(0, W), -10, 3.5, vy=150, vx=random.uniform(-60, 60), size=10, rot=random.uniform(0, 360), spin=random.uniform(-300, 300),
+                   color=random.choice(("#FFE57A", "#FF9CC8", "#8BEA72", "#74C4FF")), drag=0.0)
+        g.text("BẠN VÔ ĐỊCH!" if mine else "NHÀ VÔ ĐỊCH", W / 2, 58, 64, "#FFE14D", INK, 7)
+        second = who.get(str(last["b"] if last["a"] == p["champion"] else last["a"]))
+        semis = [who.get(str(t["b"] if t["win"] == t["a"] else t["a"])) for t in p["ties"][:2]]
+        spots = [(champ, W / 2, 430, 236, 180, "#FFE57A", "#FFB01E", "1", "happy")]
+        spots += [(second, W / 2 - 290, 500, 180, 110, "#E9EEF8", "#A3AECB", "2", "normal")]
+        spots += [(semis[0], W / 2 + 250, 540, 140, 70, "#F0C49A", "#C98745", "3", "normal"), (semis[1], W / 2 + 430, 540, 140, 70, "#F0C49A", "#C98745", "3", "normal")]
+        for q, x, y, w, h, c1, c2, no, mood in spots:
+            if not q:
+                continue
+            bw = w * 0.98
+            g.panel(x - bw / 2, y, bw, h, c1, c2, INK, 5, 16)
+            g.text(no, x, y + min(h / 2, 62), 50 if h > 80 else 38, "#FFFFFF", INK, 5)
+            hop = abs(math.sin(now * 5)) * 22 if mood == "happy" else 0
+            ph = w * 560 / 416
+            g.img(f"p{q['look']}_{mood}", x, y + 6 - ph / 2 - hop, w)
+            nw = max(90, g.text_w(q["name"], 20) + 28)
+            g.panel(x - nw / 2, y - 16, nw, 32, "#4A5FA0", None, INK, 3, 14)
+            g.text(q["name"], x, y, 20, "#FFFFFF", INK, 2)
+        g.img("ic_cup", W / 2 + 128, 232 + 8 * math.sin(now * 3), 96, 8 * math.sin(now * 2))
+        fx.draw()
+        prize = p["prizes"].get(str(self.net.pid))
+        if prize:
+            text = f"Thưởng {'vô địch' if prize['place'] == 1 else 'á quân'}: +{prize['coins']} xu" + (" và 1 hộp bi" if prize["boxes"] else "")
+            tw = g.text_w(text, 22) + 50
+            g.panel(40, 118, tw, 46, "#4BD675", "#28A04E", INK, 4, 20)
+            g.text(text, 40 + tw / 2, 141, 22, "#FFFFFF", INK, 2.5)
+        if not p["quick"]:
+            if p["host"] == self.net.pid:
+                if g.button("Đấu giải mới", W / 2 - 130, 644, 260, 54, "green", 26, "reroll"):
+                    self.net.send(type="again")
+            else:
+                g.text("Chờ chủ phòng mở giải mới", W / 2, 670, 21, "#FFFFFF", INK, 3)
 
     def scene_match(self, dt, now):
         self.match.frame(dt)
+        if self.match:
+            self.voice_bar()
 
     # ------------------------------------------------------------ vòng lặp
     def loop(self):
@@ -804,6 +1018,7 @@ class App:
     def close(self):
         self.cfg["name"] = self.name or self.cfg["name"]
         self.save()
+        self.voice.close()
         self.net.close()
         self.local.stop()
         pg.quit()

@@ -76,6 +76,7 @@ class NetClient:
         self.gen = 0
         self.ping_ms = 0.0
         self.via = ""
+        self.on_voice = lambda pid, sound: None          # gọi thẳng từ luồng mạng để giọng nói không phải chờ khung hình
 
     @property
     def connected(self) -> bool:
@@ -175,7 +176,9 @@ class NetClient:
             kind, snap = P.unpack_server(data)
         except P.ProtocolError:
             return
-        if kind == P.U_SNAP:
+        if kind == P.U_VOICE:
+            self.on_voice(snap["pid"], snap["sound"])
+        elif kind == P.U_SNAP:
             snap["at"] = time.perf_counter()
             self.events.put(snap)
 
@@ -183,6 +186,14 @@ class NetClient:
         while gen == self.gen and self.conn:
             self.send(type="ping", t=time.perf_counter())
             time.sleep(1.0)
+
+    def send_voice(self, sound: bytes):
+        conn = self.conn
+        if conn:
+            try:
+                conn.send(P.pack_voice(sound))
+            except OSError:
+                pass
 
     def send(self, **packet):
         conn = self.conn
