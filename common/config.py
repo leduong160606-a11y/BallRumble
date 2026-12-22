@@ -16,7 +16,7 @@ def data(name: str) -> str:
 
 
 GAME_NAME = "Ball Rumble"
-VERSION = "1.0"
+VERSION = "1.1"
 
 # ---- mạng
 PORT = 5090                              # TCP / WebSocket và UDP dùng chung số cổng
@@ -46,6 +46,19 @@ ROUND_END_TIME = 5.0
 RESULT_TIME = 25.0
 QUEUE_BOT_AFTER = 10.0                   # chờ quá lâu thì ghép với máy
 MAX_ROOMS = 40
+MODES = {"1v1": "1 đấu 1", "2v2": "2 đấu 2", "cup": "Giải đấu"}
+
+# ---- giải đấu 4 người: hai trận bán kết cùng lúc, hai người thắng vào chung kết, người thua ngồi xem
+CUP_WAIT = 7.0                           # xem bảng đấu trước mỗi vòng
+CUP_RESULT = 6.0                         # xem kết quả từng trận trong giải
+CUP_PODIUM = 25.0
+CUP_PRIZE = {1: 200, 2: 100}             # xu thưởng thêm cho vô địch, á quân; chỉ có một người thật thì còn một nửa
+HISTORY_KEEP = 50                        # mỗi tài khoản lưu bấy nhiêu trận gần nhất
+
+# ---- trò chuyện bằng giọng nói (chỉ trong phòng bạn bè)
+VOICE_RATE = 16000                       # mẫu mỗi giây, một kênh
+VOICE_CHUNK = 512                        # mỗi gói 32 ms
+VOICE_PER_SEC = 45                       # gửi nhanh hơn mức này là bất thường, máy chủ bỏ bớt
 
 # ---- sàn đấu vuông có tường bao (nhìn từ trên, đơn vị mét)
 HALF = 8.0

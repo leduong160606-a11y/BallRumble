@@ -108,7 +108,7 @@ class WsConn(TcpConn):
     def connect(cls, sock, host: str) -> "WsConn":
         key = base64.b64encode(os.urandom(16)).decode()
         sock.sendall((f"GET /ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: BiDaiChien\r\n\r\n").encode())
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: BallRumble\r\n\r\n").encode())
         status, headers = cls.read_head(sock)
         if " 101" not in status:
             raise ConnectionError(f"Máy chủ chưa mở tên miền ({status.strip()})")
@@ -216,7 +216,7 @@ def accept_conn(sock) -> TcpConn:
 
 # ===================================================================== GÓI NHANH
 MAGIC = 0xB1
-U_HELLO, U_HELLO_OK, U_SNAP = 1, 2, 3
+U_HELLO, U_HELLO_OK, U_SNAP, U_VOICE = 1, 2, 3, 4
 TOKEN_LEN = 8
 _HEAD = struct.Struct("!BB")
 _SNAP = struct.Struct("!IHBB")               # nhịp, thời gian của hiệp (0,01 s), số bi, số vật thể
@@ -240,6 +240,17 @@ def unpack_hello(data: bytes) -> bytes:
     return data[2:]
 
 
+def pack_voice(sound: bytes, pid: int = 0) -> bytes:
+    """Một mẩu giọng nói 32 ms đã nén. Client gửi pid = 0, server điền đúng số của người nói rồi chuyển tiếp."""
+    return _HEAD.pack(MAGIC, U_VOICE) + bytes((pid,)) + sound
+
+
+def unpack_voice(data: bytes) -> bytes:
+    if len(data) != 3 + C.VOICE_CHUNK or data[0] != MAGIC or data[1] != U_VOICE:
+        raise ProtocolError("Gói giọng nói lạ")
+    return data[3:]
+
+
 def _cm(v):
     return max(-32768, min(32767, round(v * 100)))
 
@@ -260,10 +271,12 @@ def pack_snapshot(tick: int, battle) -> bytes:
 def unpack_server(data: bytes) -> Tuple[int, dict]:
     try:
         magic, kind = _HEAD.unpack_from(data)
-        if magic != MAGIC or kind not in (U_HELLO_OK, U_SNAP):
+        if magic != MAGIC or kind not in (U_HELLO_OK, U_SNAP, U_VOICE):
             raise ProtocolError("Gói nhanh lạ")
         if kind == U_HELLO_OK:
             return kind, {}
+        if kind == U_VOICE:
+            return kind, {"pid": data[2], "sound": unpack_voice(data)}
         tick, t, nb, nt = _SNAP.unpack_from(data, 2)
         off = 2 + _SNAP.size
         snap = {"type": "snap", "tick": tick, "t": t / 100, "balls": {}, "things": {}}
