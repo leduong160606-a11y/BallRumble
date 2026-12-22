@@ -37,7 +37,7 @@ class Player:
             time.sleep(12)
         else:
             raise SystemExit("Không nối được tên miền")
-        self.net.send(type="auth", how="resume", session=session)
+        self.net.send(type="auth", ver=C.VERSION, how="resume", session=session)
         p = self.wait(("auth_ok", "auth_failed"), 15)
         if not p or p["type"] != "auth_ok":
             raise SystemExit(f"{name} không đăng nhập được: {p}. Máy chủ đang chạy có phải ở thư mục này không?")

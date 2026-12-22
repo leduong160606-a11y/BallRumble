@@ -63,7 +63,7 @@ class Bot:
             assert P.unpack_server(self.udp.recv(2048))[0] == P.U_HELLO_OK
             threading.Thread(target=self._read_udp, daemon=True).start()
         if name:
-            self.send(type="auth", how="register", name=name, password="matkhau1")
+            self.send(type="auth", ver=C.VERSION, how="register", name=name, password="matkhau1")
             self.session = self.wait("auth_ok")["session"]
             self.wait("profile")
 
@@ -283,13 +283,21 @@ def _(ctx):
     x = Bot(ctx["port"])
     x.send(type="open", count=1)
     assert "chưa đăng nhập" in x.wait("error")["text"]
-    x.send(type="auth", how="resume", session="bịa")
+    x.send(type="auth", ver=C.VERSION, how="resume", session="bịa")
     x.wait("auth_failed")
-    x.send(type="auth", how="resume", session=a.session)
+    x.send(type="auth", ver=C.VERSION, how="resume", session=a.session)
     assert x.wait("auth_ok")["name"] == "Đương"
     a.wait("kicked")
     ctx["a"] = x
     a.close()
+
+
+@test("Bản game cũ không vào được máy chủ mới, có lời báo rõ ràng")
+def _(ctx):
+    x = Bot(ctx["port"])
+    x.send(type="auth", ver="1.0", how="register", name="Bản Cũ", password="matkhau1")
+    assert "bản mới" in x.wait("error")["text"]
+    x.close()
 
 
 @test("Dò mật khẩu: sai 5 lần thì bị khóa 1 phút, kể cả lần thứ 6 đúng")
@@ -297,9 +305,9 @@ def _(ctx):
     Bot(ctx["port"], "Nạn Nhân").close()
     x = Bot(ctx["port"])
     for _ in range(5):
-        x.send(type="auth", how="login", name="Nạn Nhân", password="sai-roi")
+        x.send(type="auth", ver=C.VERSION, how="login", name="Nạn Nhân", password="sai-roi")
         x.wait("auth_failed")
-    x.send(type="auth", how="login", name="Nạn Nhân", password="matkhau1")
+    x.send(type="auth", ver=C.VERSION, how="login", name="Nạn Nhân", password="matkhau1")
     assert "quá nhiều" in x.wait("error")["text"]
     x.close()
 
@@ -407,6 +415,109 @@ def _(ctx):
     C.PICK_TIME, C.AIM_TIME, C.COUNTDOWN, C.ROUND_END_TIME, C.DT = old
     ctx["server"].turbo = False
     w.close()
+
+
+@test("Giải đấu 4 người: hai bán kết, người thua được xem chung kết, có vô địch và tiền thưởng")
+def _(ctx):
+    old = (C.PICK_TIME, C.AIM_TIME, C.COUNTDOWN, C.ROUND_END_TIME, C.CUP_WAIT, C.CUP_RESULT)
+    C.PICK_TIME = C.AIM_TIME = 0.3
+    C.COUNTDOWN = C.ROUND_END_TIME = C.CUP_RESULT = 0.1
+    C.CUP_WAIT = 0.5
+    a, b = Bot(ctx["port"], "Hoa"), Bot(ctx["port"], "Lan", ws=True)
+    a.send(type="create", mode="cup")
+    rid = a.wait("room")["id"]
+    a.send(type="start")
+    assert "4 người" in a.wait("error")["text"]
+    b.send(type="join", id=rid)
+    b.wait("room", lambda p: len(p["players"]) == 2)
+    for _ in range(2):
+        a.send(type="bot", add=True)
+    a.wait("room", lambda p: len(p["players"]) == 4)
+    before = {x.pid: ctx["server"].db.profile(ctx["server"].clients[x.pid].uid) for x in (a, b)}
+    ctx["server"].turbo = True
+    a.send(type="start")
+    first = a.wait("room", lambda p: p["phase"] == "bracket")
+    assert len(first["ties"]) == 2 and len({t[k] for t in first["ties"] for k in "ab"}) == 4
+    final = a.wait("room", lambda p: p["phase"] == "bracket" and p["stage"] == 1, t=300)
+    pair = {final["ties"][2]["a"], final["ties"][2]["b"]}
+    assert pair == {t["win"] for t in final["ties"][:2]} and all(min(t["score"]) == 0 for t in final["ties"][:2])
+    for x in (a, b):                                      # đấu hay ngồi xem thì cũng nhận được trận chung kết
+        live = x.wait("room", lambda p: (p.get("cup") or {}).get("name") == "Chung kết" and p["phase"] == "fight", t=60)
+        assert {p["pid"] for p in live["players"]} == pair
+    end = a.wait("room", lambda p: p["phase"] == "podium", t=300)
+    assert end["champion"] in pair
+    ctx["server"].turbo = False
+    for x in (a, b):
+        prize = end["prizes"].get(str(x.pid))
+        assert (prize is not None) == (x.pid in pair)
+        h = ctx["server"].db.history(ctx["server"].clients[x.pid].uid)
+        assert len(h["rows"]) == (2 if x.pid in pair else 1) and h["rows"][0]["mode"] == "cup"
+        if prize and prize["place"] == 1:
+            now = ctx["server"].db.profile(ctx["server"].clients[x.pid].uid)
+            assert prize == {"place": 1, "coins": 200, "boxes": 1} and now["coins"] >= before[x.pid]["coins"] + 400 and h["cups"] == 1
+    a.send(type="again")
+    a.wait("room", lambda p: p["phase"] == "lobby")
+    C.PICK_TIME, C.AIM_TIME, C.COUNTDOWN, C.ROUND_END_TIME, C.CUP_WAIT, C.CUP_RESULT = old
+    ctx["hoa"], ctx["lan"] = a, b
+
+
+@test("Bỏ giải giữa chừng: đối thủ đi tiếp, người còn lại không bị kẹt")
+def _(ctx):
+    a, b = ctx["hoa"], ctx["lan"]
+    old, C.CUP_WAIT, C.CUP_RESULT = (C.CUP_WAIT, C.CUP_RESULT), 0.3, 0.2
+    a.send(type="start")
+    a.wait("room", lambda p: p["phase"] == "pick")
+    b.close()
+    cup = next(r for r in ctx["server"].rooms.values() if r.mode == "cup")
+    time.sleep(0.5)
+    assert b.pid not in cup.players and cup.host == a.pid
+    a.send(type="leave")
+    a.wait("left")
+    time.sleep(0.2)
+    assert cup.id not in ctx["server"].rooms and not cup.humans
+    C.CUP_WAIT, C.CUP_RESULT = old
+    a.close()
+
+
+@test("Lịch sử đấu: ghi đúng đối thủ, tỉ số tim, bi đã dùng; chỉ giữ số trận gần nhất")
+def _(ctx):
+    db = Database(":memory:")
+    a, b = db.register("Đương", "matkhau1"), db.register("Phúc", "matkhau1")
+    note = lambda foe, x, y: {"foes": foe, "mates": "", "mine": x, "theirs": y, "balls": ["sat", "gai", "sat"], "dealt": 210, "quit": False}      # noqa: E731
+    for i in range(C.HISTORY_KEEP + 3):
+        db.finish_match("1v1", 4, [(a, "Đương")], [(b, "Phúc")], 2, True, True, {a: note("Phúc", 2, 0), b: note("Đương", 0, 2)})
+    ha, hb = db.history(a), db.history(b)
+    r = ha["rows"][0]
+    assert len(ha["rows"]) == C.HISTORY_KEEP and r["won"] and r["foes"] == "Phúc" and (r["mine"], r["theirs"]) == (2, 0) and r["coins"] == 100
+    assert ha["streak"] == C.HISTORY_KEEP and ha["top"] == "sat" and not hb["rows"][0]["won"] and hb["streak"] == 0
+
+
+@test("Giọng nói: chỉ người cùng phòng bạn bè nghe được, không nghe lại chính mình, gửi dồn dập thì bị bỏ bớt")
+def _(ctx):
+    from client.voice import decode, encode
+    a, b, c = Bot(ctx["port"], "Mai"), Bot(ctx["port"], "Khoa", ws=True), Bot(ctx["port"], "Vy Vy")
+    a.send(type="create", mode="1v1")
+    b.send(type="join", id=a.wait("room")["id"])
+    b.wait("room", lambda p: len(p["players"]) == 2)
+    wave = [round(9000 * math.sin(i / 6)) for i in range(C.VOICE_CHUNK)]
+    sound = encode(wave)
+    assert len(sound) == C.VOICE_CHUNK and max(abs(x - y) for x, y in zip(wave, decode(sound))) < 420
+    for x in (a, b, c):
+        x.snaps.clear()
+    a.conn.send(P.pack_voice(sound))
+    c.conn.send(P.pack_voice(sound))                      # người ngoài phòng
+    a.conn.send(b"\xb1\x04rac")
+    time.sleep(0.3)
+    heard = [s for s in b.snaps if "sound" in s]
+    assert [(s["pid"], s["sound"]) for s in heard] == [(a.pid, sound)] and not a.snaps and not c.snaps
+    for _ in range(300):
+        a.conn.send(P.pack_voice(sound))
+    time.sleep(0.5)
+    assert len(b.snaps) < 100
+    c.send(type="practice", mode="1v1")
+    c.wait("room")
+    for x in (a, b, c):
+        x.close()
 
 
 @test("Gói rác, gói UDP giả mạo không làm sập máy chủ")
